@@ -13,6 +13,22 @@ from validators import require_code, require_playlist_status, require_positive_i
 router = APIRouter(prefix="/api/playlists", tags=["playlists"])
 
 
+def require_playlist_ref(conn, playlist_id) -> dict:
+    """覆盖/求值链路共用：按编号核对清单账实，不存在则 404。"""
+    row = conn.execute("SELECT * FROM playlists WHERE id=?", (playlist_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "覆盖引用的清单不存在")
+    return dict(row)
+
+
+def require_asset_ref(conn, asset_id) -> dict:
+    """覆盖/求值链路共用：按编号核对素材账实，不存在则 404。"""
+    row = conn.execute("SELECT * FROM assets WHERE id=?", (asset_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "覆盖引用的素材不存在")
+    return dict(row)
+
+
 @router.get("")
 def list_playlists(authorization: str | None = Header(default=None)):
     current_user(authorization)

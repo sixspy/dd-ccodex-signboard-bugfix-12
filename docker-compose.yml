@@ -1,9 +1,9 @@
-name: signboard
+name: signboard-bugfix-12
 services:
   app:
     build: .
     ports:
-      - "11730:8000"
+      - "11937:8000"
     volumes:
       - ./data:/app/data
     healthcheck:

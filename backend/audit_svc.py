@@ -29,6 +29,37 @@ def write_history(entity_kind: str, entity_id: int, action: str, detail: str, ac
         conn.commit()
 
 
+def write_override_reject(actor: str, path: str, reason: str, payload: dict) -> None:
+    """BUGFIX-12：残缺覆盖被拒写必须留痕，正式区零增但审计可见。"""
+    write_audit(
+        actor,
+        f"override.{path}.rejected",
+        {"reason": reason, "payload": payload},
+    )
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO change_history(entity_kind,entity_id,action,detail,actor,created_at) VALUES(?,?,?,?,?,?)",
+            (
+                "override",
+                int(payload.get("screen_id") or 0),
+                f"{path}_rejected",
+                f"残缺覆盖拒写：{reason}",
+                actor,
+                time.time(),
+            ),
+        )
+        conn.commit()
+
+
+def write_override_degraded(screen_id: int, reason: str, actor: str) -> None:
+    """BUGFIX-12：求值遇到历史残缺覆盖而降级，必须留痕，禁止静默假绿。"""
+    write_audit(
+        actor,
+        "evaluate.override_degraded",
+        {"screen_id": screen_id, "reason": reason},
+    )
+
+
 @router.get("/recent")
 def recent(limit: int = 50, authorization: str | None = Header(default=None)):
     current_user(authorization)

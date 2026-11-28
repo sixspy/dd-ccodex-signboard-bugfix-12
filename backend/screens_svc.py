@@ -12,6 +12,14 @@ from validators import require_code, require_screen_status, require_title
 router = APIRouter(prefix="/api/screens", tags=["screens"])
 
 
+def require_screen_ref(conn, screen_id) -> dict:
+    """覆盖链路共用：按编号核对屏幕账实，不存在则 404。"""
+    row = conn.execute("SELECT * FROM screens WHERE id=?", (screen_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "屏幕不存在")
+    return dict(row)
+
+
 def _enrich(row: dict, zone: dict | None = None) -> dict:
     row["status_label"] = SCREEN_STATUS_LABEL.get(row["status"], row["status"])
     if zone:
@@ -39,6 +47,30 @@ def list_screens(authorization: str | None = Header(default=None)):
         d["status_label"] = SCREEN_STATUS_LABEL.get(d["status"], d["status"])
         d["zone_type_label"] = ZONE_TYPE_LABEL.get(d["zone_type"], d["zone_type"])
         items.append(d)
+    # BUGFIX-12：屏幕台账同事务带出当前正式激活覆盖，便于发现残缺/强制态。
+    with connect() as conn:
+        ov_rows = conn.execute(
+            """
+            SELECT o.screen_id, o.id override_id, o.effect, o.playlist_id, o.asset_id
+            FROM overrides o
+            WHERE o.official=1 AND o.active=1
+            ORDER BY o.id DESC
+            """
+        ).fetchall()
+    latest: dict[int, dict] = {}
+    for ov in ov_rows:
+        latest.setdefault(ov["screen_id"], dict(ov))
+    for d in items:
+        ov = latest.get(d["id"])
+        d["active_override"] = ov
+        if ov:
+            malformed = (
+                (ov["effect"] == "force_playlist" and not ov["playlist_id"])
+                or (ov["effect"] == "force_asset" and not ov["asset_id"])
+            )
+            d["override_malformed"] = 1 if malformed else 0
+        else:
+            d["override_malformed"] = 0
     return {"items": items}
 
 

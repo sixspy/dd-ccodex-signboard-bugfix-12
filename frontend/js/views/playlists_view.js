@@ -3,12 +3,14 @@ window.SB_VIEWS["playlists-view"] = {
   template: `
   <div class="panel">
     <h2>播放清单</h2>
-    <p class="lead">有序素材序列；置为可播后才能发布上屏。</p>
+    <p class="lead">有序素材序列；置为可播后才能发布上屏。强制清单覆盖须按下列清单号补号后才生效。</p>
     <table>
-      <thead><tr><th>编码</th><th>标题</th><th>状态</th><th>过渡</th><th>条目数</th><th>负责人</th></tr></thead>
+      <thead><tr><th>ID</th><th>编码</th><th>标题</th><th>状态</th><th>过渡</th><th>条目数</th><th>负责人</th></tr></thead>
       <tbody>
         <tr v-for="p in items" :key="p.id">
-          <td>{{ p.code }}</td><td>{{ p.title }}</td><td>{{ p.status }}</td>
+          <td>{{ p.id }}</td>
+          <td>{{ p.code }}</td><td>{{ p.title }}</td>
+          <td><span class="badge" :class="p.status==='ready' ? '' : 'warn'">{{ p.status }}</span></td>
           <td>{{ p.transition }}</td><td>{{ p.item_count }}</td><td>{{ p.owner }}</td>
         </tr>
       </tbody>

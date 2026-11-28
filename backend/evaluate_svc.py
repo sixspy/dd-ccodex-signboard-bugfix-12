@@ -5,15 +5,26 @@ from datetime import datetime
 from fastapi import APIRouter, Header, HTTPException
 
 from auth import current_user
+from audit_svc import write_override_degraded
 from db import connect, rows_to_list
 from validators import require_hm, require_positive_int, window_covers
 
 router = APIRouter(prefix="/api/evaluate", tags=["evaluate"])
 
 
+def _malformed_override_reason(ov) -> str:
+    """识别历史残缺覆盖：效果与其必需载荷不匹配时返回降级原因，否则空串。"""
+    effect = ov["effect"]
+    if effect == "force_playlist" and not ov["playlist_id"]:
+        return "残缺强制清单覆盖：缺少清单号，已降级，禁止按强制清单上屏"
+    if effect == "force_asset" and not ov["asset_id"]:
+        return "残缺强制单素材覆盖：缺少素材号，已降级，禁止按强制素材上屏"
+    return ""
+
+
 @router.post("/screen")
 def evaluate_screen(body: dict, authorization: str | None = Header(default=None)):
-    current_user(authorization)
+    user = current_user(authorization)
     screen_id = require_positive_int(body.get("screen_id"), "屏幕编号")
     now_hm = require_hm(body.get("now_hm") or datetime.now().strftime("%H:%M"), "求值时刻")
     weekday = str(body.get("weekday") or datetime.now().isoweekday())
@@ -26,6 +37,19 @@ def evaluate_screen(body: dict, authorization: str | None = Header(default=None)
             (screen_id,),
         ).fetchone()
         if ov:
+            # BUGFIX-12：先做效果-载荷联检，残缺覆盖显式降级并留痕，禁止空指针式假绿。
+            malformed_reason = _malformed_override_reason(ov)
+            if malformed_reason:
+                write_override_degraded(screen_id, malformed_reason, user["username"])
+                return {
+                    "source": "override",
+                    "effect": ov["effect"],
+                    "degraded": True,
+                    "forced": False,
+                    "play": None,
+                    "reason": malformed_reason,
+                    "now_hm": now_hm,
+                }
             result = {
                 "source": "override",
                 "effect": ov["effect"],
@@ -35,20 +59,43 @@ def evaluate_screen(body: dict, authorization: str | None = Header(default=None)
             }
             if ov["effect"] == "force_blank":
                 result["play"] = None
-            elif ov["effect"] == "force_asset" and ov["asset_id"]:
+            elif ov["effect"] == "force_asset":
                 asset = conn.execute("SELECT * FROM assets WHERE id=?", (ov["asset_id"],)).fetchone()
-                result["play"] = {"kind": "asset", "asset": dict(asset) if asset else None}
+                if not asset:
+                    reason = "强制单素材覆盖引用的素材不存在"
+                    write_override_degraded(screen_id, reason, user["username"])
+                    return {
+                        "source": "override",
+                        "effect": ov["effect"],
+                        "degraded": True,
+                        "forced": False,
+                        "play": None,
+                        "reason": reason,
+                        "now_hm": now_hm,
+                    }
+                result["play"] = {"kind": "asset", "asset": dict(asset), "forced": True}
             elif ov["effect"] == "force_playlist":
-                # BUGFIX-12 埋雷：缺清单号仍当已强制清单假绿
-                pid = ov["playlist_id"]
-                items = []
-                if pid:
-                    items = rows_to_list(
-                        conn.execute(
-                            "SELECT * FROM playlist_items WHERE playlist_id=? ORDER BY seq",
-                            (pid,),
-                        ).fetchall()
-                    )
+                playlist = conn.execute(
+                    "SELECT * FROM playlists WHERE id=?", (ov["playlist_id"],)
+                ).fetchone()
+                if not playlist:
+                    reason = "强制清单覆盖引用的清单号不存在"
+                    write_override_degraded(screen_id, reason, user["username"])
+                    return {
+                        "source": "override",
+                        "effect": ov["effect"],
+                        "degraded": True,
+                        "forced": False,
+                        "play": None,
+                        "reason": reason,
+                        "now_hm": now_hm,
+                    }
+                items = rows_to_list(
+                    conn.execute(
+                        "SELECT * FROM playlist_items WHERE playlist_id=? ORDER BY seq",
+                        (ov["playlist_id"],),
+                    ).fetchall()
+                )
                 result["play"] = {"kind": "playlist", "items": items, "forced": True}
             return result
         pub = conn.execute(

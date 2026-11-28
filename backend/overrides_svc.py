@@ -1,14 +1,24 @@
-"""单屏覆盖。"""
+"""单屏覆盖。
+
+BUGFIX-12 修复口径（甲路径，禁止与乙路径混用）：
+- 覆盖效果与载荷必须联检：force_playlist 缺清单号 / force_asset 缺素材号一律拒写；
+- 载荷联检与正式写库在同一把同屏写锁的互斥区内、同一事务内完成，消除先锁后验的竞态；
+- 残缺载荷正式区零增（既有激活行不被静默停用），仅留拒写审计；
+- 影子草案与升正复用同一断言，残缺影子不得升正；
+- 鉴权维持原样，不在本修范围。
+"""
 from __future__ import annotations
 
 import time
 from fastapi import APIRouter, Header, HTTPException
 
-from audit_svc import write_audit, write_history
+from audit_svc import write_audit, write_history, write_override_reject
 from auth import current_user, require_writer
 from db import connect, rows_to_list
 from locks import acquire, release
+from playlists_svc import require_asset_ref, require_playlist_ref
 from policies import assert_override_payload
+from screens_svc import require_screen_ref
 from validators import require_effect, require_positive_int
 
 router = APIRouter(prefix="/api/overrides", tags=["overrides"])
@@ -39,6 +49,15 @@ def list_shadows(authorization: str | None = Header(default=None)):
     return {"items": rows}
 
 
+def _validate_override_payload(conn, effect: str, playlist_id, asset_id) -> None:
+    """效果-载荷联检 + 引用账实核对，全部在调用方事务/互斥区内执行。"""
+    assert_override_payload(effect, playlist_id, asset_id)
+    if effect == "force_playlist":
+        require_playlist_ref(conn, playlist_id)
+    elif effect == "force_asset":
+        require_asset_ref(conn, asset_id)
+
+
 @router.post("/official")
 def override_official(body: dict, authorization: str | None = Header(default=None)):
     user = current_user(authorization)
@@ -47,14 +66,33 @@ def override_official(body: dict, authorization: str | None = Header(default=Non
     effect = require_effect(body.get("effect"))
     playlist_id = body.get("playlist_id")
     asset_id = body.get("asset_id")
-    # BUGFIX-12 埋雷：正式口跳过 effect 载荷断言
-    # assert_override_payload(effect, playlist_id, asset_id)
     lock_key = f"override:{screen_id}"
     acquire(lock_key, user["username"])
     try:
         with connect() as conn:
-            if not conn.execute("SELECT id FROM screens WHERE id=?", (screen_id,)).fetchone():
-                raise HTTPException(404, "屏幕不存在")
+            # 先核对屏幕账实，再在同一事务/互斥区内做效果-载荷联检与写库：
+            # 校验与写入之间不存在让出锁的窗口，败方（残缺载荷）禁成功。
+            require_screen_ref(conn, screen_id)
+            try:
+                _validate_override_payload(conn, effect, playlist_id, asset_id)
+            except HTTPException as exc:
+                conn.rollback()
+                write_override_reject(
+                    user["username"],
+                    "official",
+                    str(exc.detail),
+                    {
+                        "screen_id": screen_id,
+                        "effect": effect,
+                        "playlist_id": playlist_id,
+                        "asset_id": asset_id,
+                    },
+                )
+                raise
+            count_before = conn.execute(
+                "SELECT COUNT(*) c FROM overrides WHERE screen_id=? AND official=1",
+                (screen_id,),
+            ).fetchone()["c"]
             conn.execute(
                 "UPDATE overrides SET active=0 WHERE screen_id=? AND official=1",
                 (screen_id,),
@@ -74,6 +112,14 @@ def override_official(body: dict, authorization: str | None = Header(default=Non
                 ),
             )
             oid = cur.lastrowid
+            # 同事务跨表账实：正式覆盖行数只能净增一行且载荷与效果一致。
+            count_after = conn.execute(
+                "SELECT COUNT(*) c FROM overrides WHERE screen_id=? AND official=1",
+                (screen_id,),
+            ).fetchone()["c"]
+            if count_after != count_before + 1:
+                conn.rollback()
+                raise HTTPException(500, "覆盖账实核对失败，事务回滚")
             conn.commit()
         write_history("override", oid, "official", effect, user["username"])
         write_audit(user["username"], "override.official", {"id": oid})
@@ -90,10 +136,24 @@ def override_shadow(body: dict, authorization: str | None = Header(default=None)
     effect = require_effect(body.get("effect"))
     playlist_id = body.get("playlist_id")
     asset_id = body.get("asset_id")
-    assert_override_payload(effect, playlist_id, asset_id)
     with connect() as conn:
-        if not conn.execute("SELECT id FROM screens WHERE id=?", (screen_id,)).fetchone():
-            raise HTTPException(404, "屏幕不存在")
+        require_screen_ref(conn, screen_id)
+        try:
+            _validate_override_payload(conn, effect, playlist_id, asset_id)
+        except HTTPException as exc:
+            conn.rollback()
+            write_override_reject(
+                user["username"],
+                "shadow",
+                str(exc.detail),
+                {
+                    "screen_id": screen_id,
+                    "effect": effect,
+                    "playlist_id": playlist_id,
+                    "asset_id": asset_id,
+                },
+            )
+            raise
         cur = conn.execute(
             "INSERT INTO override_shadows(screen_id,effect,playlist_id,asset_id,note,status,created_at,created_by) VALUES(?,?,?,?,?,?,?,?)",
             (
@@ -126,6 +186,8 @@ def promote_override(shadow_id: int, authorization: str | None = Header(default=
     try:
         with connect() as conn:
             sh = conn.execute("SELECT * FROM override_shadows WHERE id=?", (shadow_id,)).fetchone()
+            # 升正前在互斥区内重新联检：历史残缺影子不得升入正式区。
+            _validate_override_payload(conn, sh["effect"], sh["playlist_id"], sh["asset_id"])
             conn.execute(
                 "UPDATE overrides SET active=0 WHERE screen_id=? AND official=1",
                 (screen_id,),
